@@ -2,7 +2,7 @@
   "name": "airlock",
   "displayName": "Airlock",
   "description": "Lets Claude Code open, close and list its Claude tabs in VS Code, so sessions can hand off to new tabs.",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "publisher": "airlock",
   "license": "UNLICENSED",
   "private": true,

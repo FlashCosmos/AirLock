@@ -79,8 +79,8 @@ Airlock answers invalid JSON with an error.
 
 ```json
 { "action": "list",  "cwd": "/path/to/workspace" }
-{ "action": "open",  "cwd": "/path/to/workspace", "prompt": "<brief>", "send": true }
-{ "action": "open",  "cwd": "/path/to/workspace", "session": "<id, optional>", "prompt": "<text, optional>" }
+{ "action": "open",  "cwd": "/path/to/workspace", "prompt": "<brief>", "send": true, "effort": "<level, optional>" }
+{ "action": "open",  "cwd": "/path/to/workspace", "session": "<id, optional>", "prompt": "<text, optional>", "effort": "<level, optional>" }
 { "action": "close", "cwd": "/path/to/workspace", "session": "<id>" }
 { "action": "title", "cwd": "/path/to/workspace", "session": "<id>", "name": "<short name>" }
 { "action": "start", "cwd": "/path/to/workspace", "prompt": "<task>", "open": true }
@@ -94,6 +94,12 @@ Airlock answers invalid JSON with an error.
   and the brief is left typed in the new tab.
 - `open` without `send` opens a blank tab, or with `session` opens or focuses that conversation.
   `prompt` only pre-fills the input box.
+- A new tab's response includes its `session` id and `name` (the name `ListAgents` shows, for
+  `SendMessage`), when Airlock can tell which session the tab started.
+- `effort` (`low`, `medium`, `high`, `xhigh` or `max`) starts a new tab at that effort level, for
+  example a `high` QC tab opened by a `medium` coordinator. It works with and without `send`.
+  The response adds `effortApplied: true` once the tab's session has started with it. See
+  [Effort levels](#effort-levels).
 - `close` reveals that session's tab and closes it, and only ever closes Claude conversation tabs.
   A session's own id is in `$CLAUDE_CODE_SESSION_ID`.
 - `title` names a session in the Session Manager (shows after a window reload). Airlock keeps the
@@ -102,6 +108,25 @@ Airlock answers invalid JSON with an error.
   and returns its `session` id; output goes to `~/.claude/airlock/runs/`. Don't use it for handoffs:
   the session ends after one reply, and with `"open": true` the tab can open blank.
 - Requests older than 60 s are ignored.
+
+Airlock finds Claude's session files through `CLAUDE_CONFIG_DIR` (from the Claude extension's
+`claudeCode.environmentVariables` setting or VS Code's own environment, as with an account
+rotator), and falls back to `~/.claude`. Request files always go in `~/.claude/airlock/`.
+
+## Effort levels
+
+The Claude extension can't be told an effort level when it opens a tab, and its effort picker saves
+your default for every new session. So for `"effort"`, Airlock briefly adds
+`CLAUDE_CODE_EFFORT_LEVEL=<level>` to the Claude extension's `claudeCode.environmentVariables` user
+setting, opens the tab, waits until the tab's session has started (up to 30 s), then puts the
+setting back exactly as it was. If the setting didn't exist before, it is removed again, so no
+default is left behind. Your saved effort level (`effortLevel` in Claude's settings) is never touched.
+
+- The level holds for that tab until it is closed: `/effort` in that tab can't change it. After a
+  window reload the tab comes back at your normal effort level.
+- Tabs that any VS Code window on the computer starts during those few seconds get the level too.
+  Airlock opens one effort tab at a time across windows.
+- If VS Code quits midway, Airlock restores the setting the next time it starts.
 
 ## Telling Claude about it
 
@@ -143,6 +168,10 @@ If `autoSend` is false:
    (it shows in the Session Manager after the next window reload).
 
 Once all are briefed, send each new session a short note with the others' names so they can message each other.
+
+Effort: to start a new tab at a set effort level (e.g. a QC tab at high while you run at medium), add
+`"effort":"<low|medium|high|xhigh|max>"` to its `open` request. `effortApplied: true` in the response confirms it.
+Leave `effort` out to use the user's normal level. The response's `session` and `name` identify the new tab.
 
 Other actions:
 - Close a tab: `{"action":"close","cwd":"<workspace>","session":"<session id>"}`. This session's own id is in

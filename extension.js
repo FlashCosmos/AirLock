@@ -1,7 +1,11 @@
 // Airlock
 // Polls ~/.claude/airlock/requests/*.json and performs one of these actions:
-//   { "action": "open",  "cwd": "<folder>", "session": "<id>"?, "prompt": "<text>"?, "send": true? }
+//   { "action": "open",  "cwd": "<folder>", "session": "<id>"?, "prompt": "<text>"?, "send": true?, "effort": "<level>"? }
 //       with "send": true and a prompt, the companion "Airlock Send" presses Send in the new tab.
+//       "effort" (low|medium|high|xhigh|max) starts the new tab at that effort level: Airlock adds
+//       CLAUDE_CODE_EFFORT_LEVEL to claudeCode.environmentVariables until the tab's session has
+//       started, then puts the setting back exactly as it was (removed again if it wasn't set).
+//       A new tab's response includes its `session` id and `name` (as ListAgents shows it).
 //   { "action": "close", "cwd": "<folder>", "session": "<id>" }
 //   { "action": "list",  "cwd": "<folder>" }
 //   { "action": "title", "cwd": "<folder>", "session": "<id>", "name": "<title>" }
@@ -61,11 +65,168 @@ function activeClaudeTab() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Claude's config folders. Sessions get CLAUDE_CONFIG_DIR from the Claude extension's
+// environmentVariables setting or from VS Code's own environment (e.g. an account rotator);
+// without either it is ~/.claude. Returns the existing `sub` folders of all of them, deduplicated
+// (a rotator may link its folders back to ~/.claude).
+function expandHome(p) { return p.replace(/^~(?=$|[\\/])/, os.homedir()); }
+
+function claudeSubdirs(sub) {
+  const fromSetting = envEntries(vscode.workspace.getConfiguration('claudeCode').get('environmentVariables'))
+    .find((e) => e.name === 'CLAUDE_CONFIG_DIR');
+  const roots = [fromSetting && fromSetting.value && expandHome(fromSetting.value), process.env.CLAUDE_CONFIG_DIR, path.join(os.homedir(), '.claude')];
+  const out = []; const seen = new Set();
+  for (const r of roots) {
+    if (!r) continue;
+    const d = path.join(r, sub);
+    if (!fs.existsSync(d)) continue;
+    const k = norm(d);
+    if (!seen.has(k)) { seen.add(k); out.push(d); }
+  }
+  return out;
+}
+
+// Running Claude sessions register in <config>/sessions/<pid>.json (sessionId, cwd, startedAt, name).
+function readRegistry() {
+  const out = [];
+  for (const dir of claudeSubdirs('sessions')) {
+    let files = [];
+    try { files = fs.readdirSync(dir).filter((f) => /^\d+\.json$/.test(f)); } catch { continue; }
+    for (const f of files) {
+      try { const s = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')); if (s && s.sessionId) out.push(s); } catch {}
+    }
+  }
+  return out;
+}
+
+function registryIds() { return new Set(readRegistry().map((s) => s.sessionId)); }
+
+// Sessions this window's Claude extension started since `since` that weren't registered before.
+function newTabSessions(since, before) {
+  return readRegistry().filter((s) => !before.has(s.sessionId) && (s.startedAt || 0) >= since - 2000
+    && String(s.entrypoint || '').includes('vscode') && s.cwd && ownsCwd(s.cwd));
+}
+
+async function waitNewTabSession(since, before, ms, stop) {
+  for (let t = Date.now(); Date.now() - t < ms; ) {
+    const found = newTabSessions(since, before);
+    if (found.length === 1) return found[0];
+    if (found.length > 1 || (stop && stop())) return undefined; // never guess between two new tabs
+    await sleep(300);
+  }
+  return undefined;
+}
+
 async function doOpen(req) {
+  const effort = req.effort === undefined || req.effort === null || req.effort === '' ? undefined : String(req.effort).toLowerCase();
+  if (effort === undefined) return openTab(req);
+  if (!EFFORTS.includes(effort)) return { ok: false, error: 'effort must be one of: ' + EFFORTS.join(', '), tabs: listTabs() };
+  if (req.session) return { ok: false, error: 'effort only applies to a new tab; leave out session', tabs: listTabs() };
+  if (req.send && req.prompt && !(await autoSendAvailable())) return openTab(req); // reports the error, opens nothing
+  return withEffort(effort, req);
+}
+
+async function openTab(req) {
   if (req.send && req.prompt && !req.session) return doOpenAndSend(req);
+  const since = Date.now();
+  const before = registryIds();
   await vscode.commands.executeCommand('claude-vscode.primaryEditor.open', req.session || undefined, req.prompt || undefined);
   await sleep(1000);
-  return { ok: true, tabs: listTabs() };
+  if (req.session) return { ok: true, tabs: listTabs() };
+  const s = await waitNewTabSession(since, before, 8000);
+  return { ok: true, session: s && s.sessionId, name: s && s.name, tabs: listTabs() };
+}
+
+// ---- effort for a new tab ----
+// The Claude extension reads claudeCode.environmentVariables (scope: machine, so the user-level value)
+// each time it starts a session. Airlock adds CLAUDE_CODE_EFFORT_LEVEL there, opens the tab, waits until
+// the tab's session is registered, and restores the setting. A lock file serializes this across VS Code
+// windows and lets a later window restore the setting if this one died midway.
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const EFFORT_VAR = 'CLAUDE_CODE_EFFORT_LEVEL';
+const EFFORT_LOCK = path.join(ROOT, 'effort-pending.json');
+const EFFORT_WAIT_MS = 30_000;
+const EFFORT_STALE_MS = 120_000;
+
+function envEntries(v) {
+  if (Array.isArray(v)) return v.filter((e) => e && typeof e === 'object' && typeof e.name === 'string');
+  if (v && typeof v === 'object') return Object.entries(v).map(([name, value]) => ({ name, value }));
+  return [];
+}
+
+function withEffortVar(original, level) {
+  if (original && typeof original === 'object' && !Array.isArray(original)) return { ...original, [EFFORT_VAR]: level };
+  return [...envEntries(original).filter((e) => e.name !== EFFORT_VAR), { name: EFFORT_VAR, value: level }];
+}
+
+const envConfig = () => vscode.workspace.getConfiguration('claudeCode');
+const userEnvValue = () => (envConfig().inspect('environmentVariables') || {}).globalValue;
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+// Put the setting back. If someone changed it meanwhile, only take Airlock's entry out of their value.
+async function restoreEffortEnv(rec) {
+  const current = userEnvValue();
+  const hadSame = envEntries(rec.original).some((e) => e.name === EFFORT_VAR && String(e.value) === rec.level);
+  let value;
+  if (same(current, rec.applied)) value = rec.hadValue ? rec.original : undefined;
+  else if (hadSame) value = current; // the user's own entry: nothing of Airlock's to take out
+  else if (Array.isArray(current)) value = current.filter((e) => !(e && e.name === EFFORT_VAR && e.value === rec.level));
+  else if (current && typeof current === 'object') { value = { ...current }; if (value[EFFORT_VAR] === rec.level) delete value[EFFORT_VAR]; }
+  else value = current;
+  if (!rec.hadValue && value !== undefined && envEntries(value).length === 0) value = undefined;
+  if (!same(value, current)) await envConfig().update('environmentVariables', value, vscode.ConfigurationTarget.Global);
+}
+
+function readLock() { try { return JSON.parse(fs.readFileSync(EFFORT_LOCK, 'utf8')); } catch { return undefined; } }
+
+// A lock left by a window that died midway: restore its setting and remove it.
+async function recoverStaleEffort() {
+  let st;
+  try { st = fs.statSync(EFFORT_LOCK); } catch { return; }
+  if (Date.now() - st.mtimeMs < EFFORT_STALE_MS) return;
+  const rec = readLock();
+  try { if (rec && rec.applied !== undefined) await restoreEffortEnv(rec); } catch (e) { log.appendLine('could not restore effort setting: ' + e); return; }
+  try { fs.unlinkSync(EFFORT_LOCK); } catch {}
+  log.appendLine(`${new Date().toISOString()} restored claudeCode.environmentVariables left by window ${rec && rec.pid}`);
+}
+
+async function takeEffortLock() {
+  for (let t = Date.now(); Date.now() - t < 45_000; ) {
+    await recoverStaleEffort();
+    try { fs.writeFileSync(EFFORT_LOCK, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: 'wx' }); return true; }
+    catch (e) { if (e.code !== 'EEXIST') throw e; }
+    await sleep(500);
+  }
+  return false;
+}
+
+async function withEffort(level, req) {
+  if (!(await takeEffortLock())) return { ok: false, error: 'another VS Code window is opening a tab with an effort level; try again', tabs: listTabs() };
+  let rec;
+  let opening;
+  let started;
+  try {
+    const original = userEnvValue();
+    rec = { pid: process.pid, at: Date.now(), level, hadValue: original !== undefined, original, applied: withEffortVar(original, level) };
+    fs.writeFileSync(EFFORT_LOCK, JSON.stringify(rec)); // written before the change, so a crash can be undone
+    try { await envConfig().update('environmentVariables', rec.applied, vscode.ConfigurationTarget.Global); }
+    catch (e) { rec = undefined; return { ok: false, error: 'could not set claudeCode.environmentVariables: ' + String(e && e.message || e), tabs: listTabs() }; }
+    const since = Date.now();
+    const before = registryIds();
+    let done = false;
+    opening = openTab(req).finally(() => { done = true; });
+    opening.catch(() => {});
+    started = await waitNewTabSession(since, before, EFFORT_WAIT_MS, () => done && !newTabSessions(since, before).length);
+  } finally {
+    try { if (rec) await restoreEffortEnv(rec); } catch (e) { log.appendLine('could not restore effort setting: ' + e); }
+    try { fs.unlinkSync(EFFORT_LOCK); } catch {}
+  }
+  const result = await opening;
+  result.effort = level;
+  result.effortApplied = !!started;
+  if (started) { result.session = result.session || started.sessionId; result.name = result.name || started.name; }
+  else result.effortWarning = 'could not tell which session the new tab started, so the effort level may not have applied';
+  return result;
 }
 
 // Open a new Claude tab with `prompt` pre-filled, then have the "Airlock Send" companion press its
@@ -82,21 +243,22 @@ async function pressSend(tabLabel) {
 
 function findNewSession(prompt, since) {
   const snippet = JSON.stringify(prompt.slice(0, 60)).slice(1, -1);
-  const projects = path.join(os.homedir(), '.claude', 'projects');
-  let dirs = [];
-  try { dirs = fs.readdirSync(projects); } catch { return undefined; }
-  for (const d of dirs) {
-    let files = [];
-    try { files = fs.readdirSync(path.join(projects, d)).filter((f) => f.endsWith('.jsonl')); } catch { continue; }
-    for (const f of files) {
-      const full = path.join(projects, d, f);
-      try {
-        const st = fs.statSync(full);
-        if (st.mtimeMs < since) continue;
-        const fd = fs.openSync(full, 'r'); const buf = Buffer.alloc(Math.min(st.size, 262144));
-        try { fs.readSync(fd, buf, 0, buf.length, 0); } finally { fs.closeSync(fd); }
-        if (buf.toString('utf8').includes(snippet)) return f.slice(0, -6);
-      } catch {}
+  for (const projects of claudeSubdirs('projects')) {
+    let dirs = [];
+    try { dirs = fs.readdirSync(projects); } catch { continue; }
+    for (const d of dirs) {
+      let files = [];
+      try { files = fs.readdirSync(path.join(projects, d)).filter((f) => f.endsWith('.jsonl')); } catch { continue; }
+      for (const f of files) {
+        const full = path.join(projects, d, f);
+        try {
+          const st = fs.statSync(full);
+          if (st.mtimeMs < since) continue;
+          const fd = fs.openSync(full, 'r'); const buf = Buffer.alloc(Math.min(st.size, 262144));
+          try { fs.readSync(fd, buf, 0, buf.length, 0); } finally { fs.closeSync(fd); }
+          if (buf.toString('utf8').includes(snippet)) return f.slice(0, -6);
+        } catch {}
+      }
     }
   }
   return undefined;
@@ -114,6 +276,7 @@ async function doOpenAndSend(req) {
   }
   const since = Date.now();
   const before = new Set(claudeTabs());
+  const beforeIds = registryIds();
   await vscode.commands.executeCommand('claude-vscode.primaryEditor.open', undefined, req.prompt);
   let tab;
   for (let i = 0; i < 20 && !tab; i++) { await sleep(150); const t = activeClaudeTab(); if (t && !before.has(t)) tab = t; }
@@ -122,7 +285,9 @@ async function doOpenAndSend(req) {
   if (!r.sent) return { ok: true, sent: false, error: (r.error || 'not sent') + '; the prompt is typed in the new tab', tabs: listTabs() };
   let session;
   for (let i = 0; i < 30 && !session; i++) { await sleep(500); session = findNewSession(req.prompt, since); }
-  return { ok: true, sent: true, session, tabs: listTabs() };
+  const found = newTabSessions(since, beforeIds);
+  const reg = found.find((s) => s.sessionId === session) || (!session && found.length === 1 ? found[0] : undefined);
+  return { ok: true, sent: true, session: session || (reg && reg.sessionId), name: reg && reg.name, tabs: listTabs() };
 }
 
 // The Claude Code extension ships its own CLI binary; prefer it so users need no separate install.
@@ -252,12 +417,13 @@ function loadTitles() { try { return JSON.parse(fs.readFileSync(TITLES, 'utf8'))
 function saveTitles(t) { try { fs.writeFileSync(TITLES, JSON.stringify(t, null, 1)); } catch {} }
 
 function findTranscript(session) {
-  const projects = path.join(os.homedir(), '.claude', 'projects');
-  let dirs = [];
-  try { dirs = fs.readdirSync(projects); } catch { return undefined; }
-  for (const d of dirs) {
-    const f = path.join(projects, d, session + '.jsonl');
-    if (fs.existsSync(f)) return f;
+  for (const projects of claudeSubdirs('projects')) {
+    let dirs = [];
+    try { dirs = fs.readdirSync(projects); } catch { continue; }
+    for (const d of dirs) {
+      const f = path.join(projects, d, session + '.jsonl');
+      if (fs.existsSync(f)) return f;
+    }
   }
   return undefined;
 }
@@ -329,6 +495,7 @@ function activate(context) {
     vscode.commands.registerCommand('airlock.showLog', () => log.show())
   );
   log.appendLine(`active; watching ${REQ}`);
+  recoverStaleEffort().catch(() => {});
 }
 
 function deactivate() {}
