@@ -1,11 +1,14 @@
 // Airlock
 // Polls ~/.claude/airlock/requests/*.json and performs one of these actions:
-//   { "action": "open",  "cwd": "<folder>", "session": "<id>"?, "prompt": "<text>"?, "send": true?, "effort": "<level>"? }
+//   { "action": "open",  "cwd": "<folder>", "session": "<id>"?, "prompt": "<text>"?, "send": true?, "effort": "<level>"?, "pin": true? }
 //       with "send": true and a prompt, the companion "Airlock Send" presses Send in the new tab.
 //       "effort" (low|medium|high|xhigh|max) starts the new tab at that effort level: Airlock adds
 //       CLAUDE_CODE_EFFORT_LEVEL to claudeCode.environmentVariables until the tab's session has
 //       started, then puts the setting back exactly as it was (removed again if it wasn't set).
 //       A new tab's response includes its `session` id and `name` (as ListAgents shows it).
+//       "pin": true pins the tab once it is open.
+//   { "action": "pin",   "cwd": "<folder>", "session": "<id>" }   (and "unpin")
+//       pins that session's tab, then goes back to the tab you were on.
 //   { "action": "close", "cwd": "<folder>", "session": "<id>" }
 //   { "action": "list",  "cwd": "<folder>" }
 //   { "action": "title", "cwd": "<folder>", "session": "<id>", "name": "<title>" }
@@ -126,15 +129,71 @@ async function doOpen(req) {
   return withEffort(effort, req);
 }
 
+// ---- pinning ----
+// VS Code has no API to pin a given tab: its pin commands act on the active tab.
+async function setPinned(tab, pinned) {
+  if (tab.isPinned === pinned) return true;
+  if (activeClaudeTab() !== tab) return false; // never pin whatever the user switched to
+  await vscode.commands.executeCommand(pinned ? 'workbench.action.pinEditor' : 'workbench.action.unpinEditor');
+  for (let i = 0; i < 20 && tab.isPinned !== pinned; i++) await sleep(50);
+  return tab.isPinned === pinned;
+}
+
+// For "open" with "pin": adds the outcome to the response.
+async function pinResult(req, tab) {
+  if (!req.pin) return {};
+  const pinned = !!tab && await setPinned(tab, true);
+  return pinned ? { pinned } : { pinned, pinWarning: 'the tab is open but was not pinned (it was no longer the active tab); send a "pin" request with its session id' };
+}
+
+// Focus the session's tab and return it. The Claude extension may still be bringing it forward when
+// its command returns, so if the active tab hasn't changed, give it a moment before trusting it.
+async function revealSession(session) {
+  const was = activeClaudeTab();
+  await vscode.commands.executeCommand('claude-vscode.primaryEditor.open', session, undefined);
+  for (let i = 0; i < 10; i++) { await sleep(150); const t = activeClaudeTab(); if (t && t !== was) return t; }
+  return activeClaudeTab();
+}
+
+const GROUP_ORDINALS = ['First', 'Second', 'Third', 'Fourth', 'Fifth', 'Sixth', 'Seventh', 'Eighth'];
+
+async function activateTab(tab) {
+  const group = vscode.window.tabGroups.all.find((g) => g.tabs.includes(tab));
+  const ordinal = group && GROUP_ORDINALS[group.viewColumn - 1];
+  if (!ordinal) return;
+  if (!group.isActive) await vscode.commands.executeCommand(`workbench.action.focus${ordinal}EditorGroup`);
+  if (!tab.isActive) await vscode.commands.executeCommand('workbench.action.openEditorAtIndex', group.tabs.indexOf(tab));
+}
+
+async function doPin(req, pinned) {
+  if (!req.session) return { ok: false, error: req.action + ' needs a session id', tabs: listTabs() };
+  const previous = vscode.window.tabGroups.activeTabGroup.activeTab;
+  const before = new Set(claudeTabs());
+  const tab = await revealSession(req.session);
+  if (!tab) return { ok: false, error: 'active tab after reveal is not a Claude tab; nothing changed', tabs: listTabs() };
+  const done = await setPinned(tab, pinned);
+  if (previous && previous !== tab) await activateTab(previous);
+  const result = { ok: done, pinned: tab.isPinned, label: tab.label, openedTab: !before.has(tab), tabs: listTabs() };
+  if (!done) result.error = 'the tab did not stay active long enough to ' + req.action + ' it; try again';
+  return result;
+}
+
 async function openTab(req) {
   if (req.send && req.prompt && !req.session) return doOpenAndSend(req);
+  if (req.session && req.pin) {
+    const tab = await revealSession(req.session);
+    return { ok: true, ...(await pinResult(req, tab)), tabs: listTabs() };
+  }
   const since = Date.now();
+  const beforeTabs = new Set(claudeTabs());
   const before = registryIds();
   await vscode.commands.executeCommand('claude-vscode.primaryEditor.open', req.session || undefined, req.prompt || undefined);
   await sleep(1000);
   if (req.session) return { ok: true, tabs: listTabs() };
+  const added = claudeTabs().filter((t) => !beforeTabs.has(t));
+  const pin = await pinResult(req, added.length === 1 ? added[0] : undefined);
   const s = await waitNewTabSession(since, before, 8000);
-  return { ok: true, session: s && s.sessionId, name: s && s.name, tabs: listTabs() };
+  return { ok: true, ...pin, session: s && s.sessionId, name: s && s.name, tabs: listTabs() };
 }
 
 // ---- effort for a new tab ----
@@ -282,12 +341,13 @@ async function doOpenAndSend(req) {
   for (let i = 0; i < 20 && !tab; i++) { await sleep(150); const t = activeClaudeTab(); if (t && !before.has(t)) tab = t; }
   if (!tab) return { ok: false, sent: false, error: 'new tab did not become active; prompt left unsent', tabs: listTabs() };
   const r = await pressSend(tab.label);
-  if (!r.sent) return { ok: true, sent: false, error: (r.error || 'not sent') + '; the prompt is typed in the new tab', tabs: listTabs() };
+  const pin = await pinResult(req, tab); // after the press, which looks at the active tab
+  if (!r.sent) return { ok: true, sent: false, ...pin, error: (r.error || 'not sent') + '; the prompt is typed in the new tab', tabs: listTabs() };
   let session;
   for (let i = 0; i < 30 && !session; i++) { await sleep(500); session = findNewSession(req.prompt, since); }
   const found = newTabSessions(since, beforeIds);
   const reg = found.find((s) => s.sessionId === session) || (!session && found.length === 1 ? found[0] : undefined);
-  return { ok: true, sent: true, session: session || (reg && reg.sessionId), name: reg && reg.name, tabs: listTabs() };
+  return { ok: true, sent: true, ...pin, session: session || (reg && reg.sessionId), name: reg && reg.name, tabs: listTabs() };
 }
 
 // The Claude Code extension ships its own CLI binary; prefer it so users need no separate install.
@@ -347,7 +407,7 @@ function claudeTabs() {
 
 function listTabs() {
   return vscode.window.tabGroups.all.flatMap((g) =>
-    g.tabs.map((t) => ({ group: g.viewColumn, label: t.label, claude: isClaudeTab(t), active: t.isActive && g.isActive })));
+    g.tabs.map((t) => ({ group: g.viewColumn, label: t.label, claude: isClaudeTab(t), active: t.isActive && g.isActive, pinned: t.isPinned })));
 }
 
 async function doClose(req) {
@@ -394,6 +454,7 @@ async function handle(file) {
     if (age > MAX_AGE_MS) result = { ok: false, error: 'stale request ignored' };
     else if (req.action === 'open') result = await doOpen(req);
     else if (req.action === 'close') result = await doClose(req);
+    else if (req.action === 'pin' || req.action === 'unpin') result = await doPin(req, req.action === 'pin');
     else if (req.action === 'start') result = await doStart(req);
     else if (req.action === 'title') result = await doTitle(req);
     else if (req.action === 'list') result = { ok: true, autoSend: await autoSendAvailable(), tabs: listTabs() };

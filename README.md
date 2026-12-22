@@ -1,12 +1,12 @@
 # Airlock
 
-A small VS Code extension that lets Claude Code open, close and list its own Claude tabs, so a
+A small VS Code extension that lets Claude Code open, close, pin and list its own Claude tabs, so a
 session can hand off to new ones: "finish this, start the next task in a new tab, close this tab",
 or "start a Game session and an Art session and let them talk to each other".
 
 Airlock comes as two extensions:
 
-- **Airlock** does the tab work: open, close, list, and naming sessions.
+- **Airlock** does the tab work: open, close, pin, list, and naming sessions.
 - **Airlock Send** (optional, Windows only for now) presses the Send button in a new tab, so a
   handoff brief goes out by itself, with no Enter to press.
 
@@ -79,8 +79,10 @@ Airlock answers invalid JSON with an error.
 
 ```json
 { "action": "list",  "cwd": "/path/to/workspace" }
-{ "action": "open",  "cwd": "/path/to/workspace", "prompt": "<brief>", "send": true, "effort": "<level, optional>" }
+{ "action": "open",  "cwd": "/path/to/workspace", "prompt": "<brief>", "send": true, "effort": "<level, optional>", "pin": true }
 { "action": "open",  "cwd": "/path/to/workspace", "session": "<id, optional>", "prompt": "<text, optional>", "effort": "<level, optional>" }
+{ "action": "pin",   "cwd": "/path/to/workspace", "session": "<id>" }
+{ "action": "unpin", "cwd": "/path/to/workspace", "session": "<id>" }
 { "action": "close", "cwd": "/path/to/workspace", "session": "<id>" }
 { "action": "title", "cwd": "/path/to/workspace", "session": "<id>", "name": "<short name>" }
 { "action": "start", "cwd": "/path/to/workspace", "prompt": "<task>", "open": true }
@@ -100,6 +102,11 @@ Airlock answers invalid JSON with an error.
   example a `high` QC tab opened by a `medium` coordinator. It works with and without `send`.
   The response adds `effortApplied: true` once the tab's session has started with it. See
   [Effort levels](#effort-levels).
+- `pin` and `unpin` pin or unpin that session's tab: its own (`$CLAUDE_CODE_SESSION_ID`) or another's.
+  VS Code can only pin the active tab, so Airlock switches to it for a moment, then back to the tab
+  you were on. If the session has no open tab, it is opened (`openedTab: true`).
+- `"pin": true` on `open` pins the tab it opens. The response says `pinned: true`. Leave it out for
+  a normal tab. Every tab in a response's `tabs` list also has `pinned`.
 - `close` reveals that session's tab and closes it, and only ever closes Claude conversation tabs.
   A session's own id is in `$CLAUDE_CODE_SESSION_ID`.
 - `title` names a session in the Session Manager (shows after a window reload). Airlock keeps the
@@ -112,6 +119,16 @@ Airlock answers invalid JSON with an error.
 Airlock finds Claude's session files through `CLAUDE_CONFIG_DIR` (from the Claude extension's
 `claudeCode.environmentVariables` setting or VS Code's own environment, as with an account
 rotator), and falls back to `~/.claude`. Request files always go in `~/.claude/airlock/`.
+
+## Pinned tabs
+
+Pin the tab you keep coming back to, such as a coordinator, and it stays at the start of the tab bar.
+Ask Claude in that tab to "pin yourself", or ask a coordinator to pin a tab it opens. With the
+`CLAUDE.md` snippet below, a coordinator session pins its own tab when it starts.
+
+- Airlock switches to the tab for about a second to pin it. Don't type during that moment.
+- If you switch tabs while a new tab is opening, Airlock pins nothing and returns `pinned: false`
+  with a `pinWarning`. Send a `pin` request with the session id to pin it afterwards.
 
 ## Effort levels
 
@@ -172,6 +189,10 @@ Once all are briefed, send each new session a short note with the others' names 
 Effort: to start a new tab at a set effort level (e.g. a QC tab at high while you run at medium), add
 `"effort":"<low|medium|high|xhigh|max>"` to its `open` request. `effortApplied: true` in the response confirms it.
 Leave `effort` out to use the user's normal level. The response's `session` and `name` identify the new tab.
+
+Pinning: to keep a tab easy to find (e.g. a coordinator), pin it: `{"action":"pin","cwd":"<workspace>","session":"<id>"}`
+(`unpin` undoes it). Use your own id to pin yourself, or add `"pin":true` to an `open` request to pin the new tab.
+If you are the user's coordinator session, pin your own tab once when you start. Don't pin other tabs unless asked.
 
 Other actions:
 - Close a tab: `{"action":"close","cwd":"<workspace>","session":"<session id>"}`. This session's own id is in
