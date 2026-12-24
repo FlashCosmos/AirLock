@@ -109,6 +109,13 @@ Airlock answers invalid JSON with an error.
   a normal tab. Every tab in a response's `tabs` list also has `pinned`.
 - `close` reveals that session's tab and closes it, and only ever closes Claude conversation tabs.
   A session's own id is in `$CLAUDE_CODE_SESSION_ID`.
+  It takes about 3 s: Airlock checks twice that it has the right tab, and closes nothing if it can't
+  be sure.
+- If the Claude extension opens a fresh tab for the session instead of focusing an old one
+  (`revealMadeNewTab: true`), `close` closes only that fresh tab. If older tabs have the same label,
+  the response adds `ambiguous: true` and lists them in `sameLabel`. One of them may be an old tab
+  of the same session, or they may be other sessions: labels are cut to about 24 characters, and VS
+  Code doesn't say which session a tab shows. Airlock leaves them open; close the right one by hand.
 - `title` names a session in the Session Manager (shows after a window reload). Airlock keeps the
   name attached for 7 days of inactivity.
 - `start` runs a one-shot headless session (with the Claude CLI bundled in the Claude Code extension)

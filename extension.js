@@ -18,7 +18,8 @@
 //       one-shot headless run with the Claude CLI bundled in the Claude Code extension.
 //       Not for handoffs: open a blank tab and brief it with SendMessage instead (see README).
 // Only the VS Code window whose workspace contains `cwd` claims a request.
-// "close" only ever closes a Claude Code conversation tab (webview claudeVSCodePanel).
+// "close" only ever closes a Claude Code conversation tab (webview claudeVSCodePanel), and only the
+// one the Claude extension brings forward for that session; it never picks a tab by its label.
 // The result is written to ~/.claude/airlock/responses/<same name>.json.
 
 const vscode = require('vscode');
@@ -410,22 +411,37 @@ function listTabs() {
     g.tabs.map((t) => ({ group: g.viewColumn, label: t.label, claude: isClaudeTab(t), active: t.isActive && g.isActive, pinned: t.isPinned })));
 }
 
+// VS Code doesn't say which session a tab shows, so the only safe target is the tab the Claude
+// extension brings forward for the session. Reveal until two in a row land on the same tab: a slow
+// reveal, or the user switching tabs meanwhile, could otherwise leave another session's tab active.
+async function revealSessionSurely(session) {
+  let tab = await revealSession(session);
+  for (let i = 0; i < 3; i++) {
+    const again = await revealSession(session);
+    if (again && again === tab) return tab;
+    tab = again;
+  }
+  return undefined;
+}
+
 async function doClose(req) {
   if (!req.session) return { ok: false, error: 'close needs a session id' };
   const before = new Set(claudeTabs());
-  // Revealing the session's existing tab makes it the active tab; then close exactly that tab.
-  await vscode.commands.executeCommand('claude-vscode.primaryEditor.open', req.session, undefined);
-  let tab;
-  for (let i = 0; i < 10 && !tab; i++) { await sleep(150); tab = activeClaudeTab(); }
-  if (!tab) return { ok: false, error: 'active tab after reveal is not a Claude tab; nothing closed', tabs: listTabs() };
-  // If the reveal spawned a fresh tab instead of focusing the old one, close both copies.
-  const extra = claudeTabs().filter((t) => !before.has(t) && t !== tab);
-  const victims = [tab, ...extra];
-  const original = !before.has(tab) ? claudeTabs().find((t) => before.has(t) && t.label === tab.label) : undefined;
-  if (original) victims.push(original);
-  const closed = victims.map((t) => t.label);
-  await vscode.window.tabGroups.close(victims, true);
-  return { ok: true, closed, revealMadeNewTab: !before.has(tab), tabs: listTabs() };
+  const tab = await revealSessionSurely(req.session);
+  if (!tab || activeClaudeTab() !== tab) return { ok: false, error: 'could not tell for sure which tab shows that session; nothing closed', tabs: listTabs() };
+  const revealMadeNewTab = !before.has(tab);
+  const label = tab.label;
+  // A fresh tab may mean the session also has an older tab the Claude extension lost track of. Labels
+  // are cut to about 24 characters, so even a single match can be another session: report, never close.
+  const sameLabel = revealMadeNewTab
+    ? claudeTabs().filter((t) => t !== tab && t.label.trimEnd() === label.trimEnd()).map((t) => t.label) : [];
+  if (!(await vscode.window.tabGroups.close(tab, true))) return { ok: false, error: 'VS Code did not close the tab', revealMadeNewTab, tabs: listTabs() };
+  const result = { ok: true, closed: [label], revealMadeNewTab, tabs: listTabs() };
+  if (sameLabel.length) Object.assign(result, {
+    ambiguous: true, sameLabel,
+    note: 'closed only the copy that was just opened for this session; the older tabs in sameLabel have the same label but may be other sessions, so they were left open',
+  });
+  return result;
 }
 
 async function handle(file) {
